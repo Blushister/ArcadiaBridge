@@ -141,6 +141,7 @@ public final class Bridge {
                     BridgeConfig.DB_USER.get(), BridgeConfig.DB_PASSWORD.get(), BridgeConfig.DB_PARAMETERS.get(),
                     BridgeConfig.DB_TABLE_PREFIX.get(), BridgeConfig.DB_POOL_SIZE.get());
             repository = new Repository(database);
+            com.arcadia.bridge.moderation.TriggerWords.reload(database);
             election = new PrimaryElection(database,
                     "arcadiabridge:" + database.databaseName() + ":" + database.tablePrefix() + "primary");
             LOGGER.info("[ArcadiaBridge] Connecte a MySQL.");
@@ -310,6 +311,11 @@ public final class Bridge {
     }
 
     /** @return le depot SQL, ou null si la base est indisponible. */
+    /** La base, ou null tant qu'elle n'est pas joignable. */
+    public Database database() {
+        return database;
+    }
+
     public Repository repository() {
         return repository;
     }

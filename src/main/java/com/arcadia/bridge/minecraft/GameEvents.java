@@ -17,7 +17,9 @@ import com.arcadia.bridge.permission.Permissions;
 import com.arcadia.bridge.sanction.SanctionService;
 import com.arcadia.bridge.chat.Ignores;
 import com.arcadia.bridge.chat.Replies;
+import com.arcadia.bridge.moderation.PrivateMessageLog;
 import com.arcadia.bridge.moderation.StaffPanel;
+import com.arcadia.bridge.moderation.TriggerWords;
 import com.arcadia.bridge.share.ShareCommands;
 import com.arcadia.bridge.share.Shares;
 import com.arcadia.bridge.tabs.ChatTabs;
@@ -186,6 +188,69 @@ public final class GameEvents {
     }
 
     private static final Set<String> MSG_COMMANDS = Set.of("msg", "tell", "w");
+
+    // ---------------------------------------------------------------- journal des messages prives
+
+    private static final Set<String> PRIVATE_COMMANDS = Set.of("msg", "tell", "w", "teammsg", "tm");
+    private static final Set<String> REPLY_COMMANDS = Set.of("r", "reply");
+    /** Joueur qui vient de taper /r : le /msg qu'elle relance juste apres est note "(via /r)". */
+    private static final java.util.Map<UUID, Long> REPLYING = new ConcurrentHashMap<>();
+    private static int triggerReloadSeconds;
+
+    /**
+     * Chaque message prive, tel qu'il est tape, part dans logs/Arcadia-BMP.log : avant tout traitement, donc meme s'il est
+     * ensuite refuse (mute) ou relaye vers un autre serveur. S'il contient un mot surveille, une ligne part aussi dans
+     * logs/Arcadia-Triggers.log.
+     */
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onPrivateMessageLog(CommandEvent event) {
+        CommandSourceStack source = event.getParseResults().getContext().getSource();
+        String input = event.getParseResults().getReader().getString().trim();
+        if (input.startsWith("/")) {
+            input = input.substring(1);
+        }
+        String[] parts = input.split(" ", 2);
+        String command = parts[0].toLowerCase(Locale.ROOT);
+        if (command.startsWith("minecraft:")) {
+            command = command.substring("minecraft:".length());
+        }
+        ServerPlayer player = source.getPlayer();
+        if (REPLY_COMMANDS.contains(command)) {
+            if (player != null) {
+                REPLYING.put(player.getUUID(), System.currentTimeMillis());
+            }
+            return;
+        }
+        if (!PRIVATE_COMMANDS.contains(command) || parts.length < 2 || parts[1].isBlank()) {
+            return;
+        }
+        String sender = player != null ? player.getGameProfile().getName() : source.getTextName();
+        String target = "";
+        String text = parts[1];
+        if (!command.equals("teammsg") && !command.equals("tm")) {
+            String[] rest = parts[1].split(" ", 2);
+            if (rest.length < 2 || rest[1].isBlank()) {
+                return;
+            }
+            target = rest[0];
+            text = rest[1];
+        }
+        Long replied = player == null ? null : REPLYING.remove(player.getUUID());
+        String note = replied != null && System.currentTimeMillis() - replied < 2000 ? "(via /r)" : "";
+        boolean blocked = TriggerWords.handle(player, target.isEmpty() ? "equipe" : "mp", sender, target, text);
+        PrivateMessageLog.message(sender, target, text, (note + (blocked ? " (bloque)" : "")).trim());
+        if (blocked) {
+            event.setCanceled(true);
+        }
+    }
+
+    /** Le chat public aussi : un mot surveille y laisse une ligne dans logs/Arcadia-Triggers.log. */
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onChatTriggers(ServerChatEvent event) {
+        if (TriggerWords.handle(event.getPlayer(), "chat", event.getPlayer().getGameProfile().getName(), "", event.getRawText())) {
+            event.setCanceled(true);
+        }
+    }
     private static final Set<String> WORD_CHECKED_COMMANDS = Set.of("msg", "tell", "w", "me", "teammsg", "tm");
 
     /**
@@ -334,5 +399,10 @@ public final class GameEvents {
         bridge.verification().tick();
         bridge.moderation().tick();
         bridge.updateOnlineSnapshot();
+        // Les mots surveilles sont communs a tous les serveurs : chacun relit la liste toutes les minutes.
+        if (++triggerReloadSeconds >= 60) {
+            triggerReloadSeconds = 0;
+            TriggerWords.reload(bridge.database());
+        }
     }
 }

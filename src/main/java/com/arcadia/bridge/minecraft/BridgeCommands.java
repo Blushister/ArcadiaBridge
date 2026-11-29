@@ -28,6 +28,7 @@ import com.arcadia.bridge.sanction.SanctionService.Request;
 import com.arcadia.bridge.tabs.ChatTabs;
 import com.arcadia.bridge.util.Durations;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -80,6 +81,34 @@ public final class BridgeCommands {
 
         d.register(staff("arcadia_warn", Permissions.WARN)
                 .then(player().then(reason().executes(ctx -> sanction(ctx, SanctionType.WARN, null, arg(ctx, "reason"))))));
+
+        // Mots surveilles : /arcadia_trigger add|remove <mot>, /arcadia_trigger list (communs a tous les serveurs)
+        d.register(staff("arcadia_trigger", Permissions.ADMIN)
+                .then(Commands.literal("add").then(Commands.argument("word", StringArgumentType.greedyString())
+                        .executes(ctx -> triggerChange(ctx, true))))
+                .then(Commands.literal("remove").then(Commands.argument("word", StringArgumentType.greedyString())
+                        .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(
+                                com.arcadia.bridge.moderation.TriggerWords.list(), builder))
+                        .executes(ctx -> triggerChange(ctx, false))))
+                .then(Commands.literal("list").executes(BridgeCommands::triggerList))
+                .then(Commands.literal("settings").executes(BridgeCommands::triggerSettings))
+                .then(Commands.literal("set")
+                        .then(Commands.literal("action").then(Commands.argument("value", StringArgumentType.word())
+                                .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(List.of("none", "warn", "mute", "kick", "ban"), builder))
+                                .executes(ctx -> triggerSet(ctx, "action"))))
+                        .then(Commands.literal("threshold").then(Commands.argument("value", IntegerArgumentType.integer(1, 100))
+                                .executes(ctx -> triggerSet(ctx, "threshold"))))
+                        .then(Commands.literal("window").then(Commands.argument("value", IntegerArgumentType.integer(1, 10080))
+                                .executes(ctx -> triggerSet(ctx, "window"))))
+                        .then(Commands.literal("duration").then(Commands.argument("value", StringArgumentType.word())
+                                .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(List.of("10m", "1h", "1d", "7d", "perm"), builder))
+                                .executes(ctx -> triggerSet(ctx, "duration"))))
+                        .then(Commands.literal("block").then(Commands.argument("value", BoolArgumentType.bool())
+                                .executes(ctx -> triggerSet(ctx, "block"))))
+                        .then(Commands.literal("notify").then(Commands.argument("value", BoolArgumentType.bool())
+                                .executes(ctx -> triggerSet(ctx, "notify"))))
+                        .then(Commands.literal("reason").then(Commands.argument("value", StringArgumentType.greedyString())
+                                .executes(ctx -> triggerSet(ctx, "reason"))))));
 
         d.register(staff("arcadia_history", Permissions.HISTORY)
                 .then(player().executes(BridgeCommands::history)));
@@ -618,6 +647,79 @@ public final class BridgeCommands {
         }
         reply(ctx, Bridge.get().channels().delete(name)
                 .thenApply(existed -> Lang.mc(existed ? "cmd.channel.deleted" : "cmd.channel.unknown", "channel", name)));
+        return 1;
+    }
+
+    private static int triggerChange(CommandContext<CommandSourceStack> ctx, boolean add) {
+        var db = Bridge.get() == null ? null : Bridge.get().database();
+        if (db == null) {
+            ctx.getSource().sendFailure(Lang.mc("common.unavailable"));
+            return 0;
+        }
+        String word = arg(ctx, "word").strip();
+        if (word.isEmpty() || word.length() > com.arcadia.bridge.moderation.TriggerWords.MAX_LENGTH) {
+            ctx.getSource().sendFailure(Lang.mc("cmd.trigger.invalid"));
+            return 0;
+        }
+        String by = ctx.getSource().getTextName();
+        reply(ctx, (add ? com.arcadia.bridge.moderation.TriggerWords.add(db, word, by)
+                : com.arcadia.bridge.moderation.TriggerWords.remove(db, word, by))
+                .thenApply(changed -> Lang.mc(add ? (changed ? "cmd.trigger.added" : "cmd.trigger.exists")
+                        : (changed ? "cmd.trigger.removed" : "cmd.trigger.missing"), "word", word)));
+        return 1;
+    }
+
+    /** /arcadia_trigger set <reglage> <valeur> : pour tous les serveurs. */
+    private static int triggerSet(CommandContext<CommandSourceStack> ctx, String name) {
+        var db = Bridge.get() == null ? null : Bridge.get().database();
+        if (db == null) {
+            ctx.getSource().sendFailure(Lang.mc("common.unavailable"));
+            return 0;
+        }
+        String value = switch (name) {
+            case "threshold", "window" -> Integer.toString(IntegerArgumentType.getInteger(ctx, "value"));
+            case "block", "notify" -> Boolean.toString(BoolArgumentType.getBool(ctx, "value"));
+            default -> StringArgumentType.getString(ctx, "value").strip();
+        };
+        if (name.equals("action") && !List.of("none", "warn", "mute", "kick", "ban").contains(value.toLowerCase(Locale.ROOT))) {
+            ctx.getSource().sendFailure(Lang.mc("cmd.trigger.bad_action"));
+            return 0;
+        }
+        if (name.equals("duration") && !value.equalsIgnoreCase("perm") && Durations.parse(value) <= 0) {
+            ctx.getSource().sendFailure(Lang.mc("cmd.bad_duration"));
+            return 0;
+        }
+        if (name.equals("reason") && value.length() > 500) {
+            value = value.substring(0, 500);
+        }
+        String stored = name.equals("action") ? value.toLowerCase(Locale.ROOT) : value;
+        reply(ctx, com.arcadia.bridge.moderation.TriggerWords.set(db, name, stored, ctx.getSource().getTextName())
+                .thenApply(done -> Lang.mc("cmd.trigger.set", "setting", name, "value", stored)));
+        return 1;
+    }
+
+    /** /arcadia_trigger settings : ce qui se passe quand un mot surveille est ecrit. */
+    private static int triggerSettings(CommandContext<CommandSourceStack> ctx) {
+        var s = com.arcadia.bridge.moderation.TriggerWords.settings();
+        String action = s.action().name().toLowerCase(Locale.ROOT);
+        Component message = Lang.mc("cmd.trigger.settings",
+                "count", Integer.toString(com.arcadia.bridge.moderation.TriggerWords.list().size()),
+                "action", action,
+                "threshold", Integer.toString(s.threshold()),
+                "window", Integer.toString(s.windowMinutes()),
+                "duration", s.duration(),
+                "block", Lang.get(s.block() ? "common.yes" : "common.no"),
+                "notify", Lang.get(s.alertStaff() ? "common.yes" : "common.no"),
+                "reason", s.reason().isBlank() ? Lang.get("trigger.default_reason") : s.reason());
+        ctx.getSource().sendSuccess(() -> message, false);
+        return 1;
+    }
+
+    private static int triggerList(CommandContext<CommandSourceStack> ctx) {
+        List<String> words = com.arcadia.bridge.moderation.TriggerWords.list();
+        Component message = words.isEmpty() ? Lang.mc("cmd.trigger.empty")
+                : Lang.mc("cmd.trigger.list", "count", Integer.toString(words.size()), "words", String.join(", ", words));
+        ctx.getSource().sendSuccess(() -> message, false);
         return 1;
     }
 
